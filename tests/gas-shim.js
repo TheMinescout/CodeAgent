@@ -23,6 +23,7 @@ function makeFile({ id, name, content, mimeType }) {
     trashed: false,
     getId: () => file.id,
     getName: () => file.name,
+    getMimeType: () => file.mimeType,
     getBlob: () => ({ getDataAsString: () => file.content }),
     setContent: next => { file.content = next; },
     setTrashed: value => { file.trashed = value !== false; },
@@ -80,7 +81,10 @@ function createEnvironment(options = {}) {
       getAttachments: () => attachments.map(attachment => ({
         getName: () => attachment.name,
         getContentType: () => attachment.contentType || 'text/plain',
-        getDataAsString: () => attachment.content || ''
+        getDataAsString: () => {
+          if (attachment.unreadable) throw new Error(`Cannot read attachment ${attachment.name}`);
+          return attachment.content || '';
+        }
       })),
       reply: (body, replyOptions) => { replies.push({ messageId: id, body, options: replyOptions }); }
     };
@@ -272,7 +276,7 @@ function createEnvironment(options = {}) {
 
 function makeJob(overrides = {}) {
   return {
-    version: 9,
+    version: 10,
     jobId: overrides.jobId || 'job_test_1',
     threadId: overrides.threadId || 'thread_1',
     messageId: overrides.messageId || 'message_1',

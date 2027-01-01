@@ -1,11 +1,12 @@
 /**
  * =============================================================================
- * CodeAgent v9 — Google Apps Script
+ * CodeAgent v10 — Google Apps Script
  * =============================================================================
  *
  * Gmail -> persistent Drive queue -> Groq coding agent -> HTML preview
  *
- * v9 keeps the v8 architecture and closes the remaining durability gaps:
+ * v10 keeps the v9 architecture and closes the remaining intake, transport, and
+ * privacy gaps:
  *   - SAFE BY DEFAULT: disabled until enableCodeAgent() is run.
  *   - Exactly TWO stable managed triggers when enabled:
  *       1) processCodeEmails — Gmail intake every 5 minutes.
@@ -34,6 +35,15 @@
  *   - Jobs that stay unfinished past MAX_JOB_AGE_MS are failed with a notice
  *     instead of occupying the queue indefinitely.
  *   - Retry counters are stage-aware: a retry never rewinds the state machine.
+ *   - The Web App preview endpoint only serves CodeAgent artifacts, so it cannot
+ *     be used to read arbitrary Drive files as the script owner.
+ *   - Network failures, unparseable responses, and empty completions are treated
+ *     as transient and retried instead of failing the job on the first attempt.
+ *   - An unreadable attachment is skipped and recorded in the prompt instead of
+ *     aborting job creation and leaving the message unread forever.
+ *   - Recipients are validated, so a malformed address cannot strand a job.
+ *   - One Gmail poll queues several unread requests within the execution budget.
+ *   - initializeCodeAgent() always leaves CodeAgent disabled, as documented.
  *
  * IMPORTANT
  *   Replace your current CodeAgent code with this file. Run initializeCodeAgent()
@@ -45,10 +55,6 @@ const CONFIG = Object.freeze({
   ENABLE_PROPERTY: 'CODE_AGENT_ENABLED',
   GROQ_KEY_PROPERTY: 'GROQ_API_KEY',
   WEB_APP_URL_PROPERTY: 'WEB_APP_URL',
-  GITHUB_TOKEN_PROPERTY: 'GITHUB_TOKEN',
-  GITHUB_OWNER_PROPERTY: 'GITHUB_OWNER',
-  GITHUB_REPO_PROPERTY: 'GITHUB_REPO',
-  SLACK_WEBHOOK_PROPERTY: 'SLACK_WEBHOOK_URL',
   PROCESSED_MESSAGES_PROPERTY: 'PROCESSED_MESSAGE_IDS',
   API_URL: 'https://api.groq.com/openai/v1/chat/completions',
   GROQ_MODEL: 'openai/gpt-oss-120b',
@@ -64,12 +70,15 @@ const CONFIG = Object.freeze({
   MAX_JOB_AGE_MS: 7 * 24 * 60 * 60 * 1000,
   POLL_MINUTES: 5,
   WORKER_MINUTES: 1,
+  MAX_THREADS_PER_POLL: 5,
+  MAX_THREADS_HANDLED_PER_POLL: 5,
   GMAIL_QUOTA_PAUSE_MS: 12 * 60 * 60 * 1000,
   MAX_EXECUTION_TIME_MS: 4 * 60 * 1000,
   MAX_TOTAL_INPUT_CHARS: 400000,
   MAX_SOURCE_SUMMARY_CHARS: 2200,
   MIN_SPLIT_CHARS: 300,
   JOB_FOLDER_NAME: 'CodeAgent_Jobs',
+  PREVIEW_FILE_PREFIX: 'CodePreview_',
   LOCK_WAIT_MS: 5000,
   MANAGED_TRIGGER_NAMES: ['processCodeEmails', 'resumeJobs']
 });
@@ -91,7 +100,7 @@ function disableCodeAgent() {
 
 function initializeCodeAgent() {
   const props = getScriptProperties_();
-  if (!props.getProperty(CONFIG.ENABLE_PROPERTY)) props.setProperty(CONFIG.ENABLE_PROPERTY, 'false');
+  props.setProperty(CONFIG.ENABLE_PROPERTY, 'false');
   deleteManagedTriggers_();
   console.log('Initialized safely. CodeAgent remains DISABLED. Existing jobs were preserved.');
 }
@@ -128,12 +137,25 @@ function doGet(e) {
   if (!id) return HtmlService.createHtmlOutput('No preview ID provided.');
   try {
     const file = DriveApp.getFileById(id);
+    if (!isPreviewFile_(file)) {
+      console.warn(`doGet refused a non-preview file: ${id}`);
+      return HtmlService.createHtmlOutput('Preview expired or not found.');
+    }
     const htmlContent = file.getBlob().getDataAsString();
     return HtmlService.createHtmlOutput(htmlContent).setTitle('Code Preview').addMetaTag('viewport', 'width=device-width, initial-scale=1');
   } catch (err) {
     console.error('doGet error:', err);
     return HtmlService.createHtmlOutput('Preview expired or not found.');
   }
+}
+
+// The web app runs as the script owner, so an unchecked ID would let anyone read
+// any Drive file through the preview URL. Only CodeAgent artifacts may be served.
+function isPreviewFile_(file) {
+  const name = String(file.getName() || '');
+  let mimeType = '';
+  try { mimeType = String(file.getMimeType() || ''); } catch (_) { mimeType = ''; }
+  return name.indexOf(CONFIG.PREVIEW_FILE_PREFIX) === 0 && (!mimeType || mimeType === MimeType.HTML);
 }
 
 function processCodeEmails() {
@@ -148,10 +170,15 @@ function processCodeEmails() {
 }
 
 function pollGmailForNewJobs_() {
+  const startTime = Date.now();
   try {
-    const threads = GmailApp.search('label:CodeAgent is:unread', 0, 5);
+    const threads = GmailApp.search('label:CodeAgent is:unread', 0, CONFIG.MAX_THREADS_PER_POLL);
     console.log(`Gmail polling found ${threads.length} candidate thread(s).`);
-    for (const thread of threads) if (initializeJobFromThread_(thread)) return;
+    let handled = 0;
+    for (const thread of threads) {
+      if (handled >= CONFIG.MAX_THREADS_HANDLED_PER_POLL || hasTimedOut_(startTime)) return;
+      if (initializeJobFromThread_(thread)) handled++;
+    }
   } catch (err) {
     if (isGmailQuotaError_(err)) { pauseGmailAfterQuotaError_(err); console.error('Gmail quota/service limit reached. Gmail intake paused.'); return; }
     console.error('Gmail polling failed:', err);
@@ -179,7 +206,7 @@ function initializeJobFromThread_(thread) {
     }
     const chunks = splitIntoChunks_(sourceText);
     const state = {
-      version: 9,
+      version: 10,
       jobId: `job_${Date.now()}_${Math.floor(Math.random() * 100000)}`,
       threadId: thread.getId(),
       messageId: latestMessage.getId(),
@@ -269,7 +296,7 @@ function processSingleJob_(file, startTime) {
     const result = finalizeJob_(state);
     if (!result.ok) return handleModelFailure_(file, state, result, 'finalization');
     let htmlFile;
-    try { htmlFile = DriveApp.createFile(`CodePreview_${Date.now()}.html`, result.html, MimeType.HTML); }
+    try { htmlFile = DriveApp.createFile(`${CONFIG.PREVIEW_FILE_PREFIX}${Date.now()}.html`, result.html, MimeType.HTML); }
     catch (err) { state.stage = 'RETRY_DRIVE'; state.deliveryError = `Could not save result to Drive: ${err}`; state.nextAttemptAt = Date.now() + 60000; saveState_(file, state); return 'WAIT'; }
     const previewUrl = makePreviewUrl_(htmlFile);
     state.stage = 'SEND_RESULT'; state.resultFileId = htmlFile.getId(); state.resultFileName = htmlFile.getName(); state.previewUrl = previewUrl; state.nextAttemptAt = Date.now(); saveState_(file, state); return 'PROCESSED';
@@ -279,8 +306,8 @@ function processSingleJob_(file, startTime) {
 
   if (state.stage === 'SEND_RESULT') {
     if (gmailQuotaPauseActive_()) { console.warn(`Job ${state.jobId}: Gmail delivery paused until ${getScriptProperties_().getProperty('GMAIL_QUOTA_PAUSED_UNTIL')}.`); return 'WAIT'; }
-    const recipient = String(state.recipientEmail || '').trim();
-    if (!recipient) { state.deliveryAttempts = Number(state.deliveryAttempts || 0) + 1; state.deliveryError = 'No recipientEmail is stored for this job.'; state.nextAttemptAt = Date.now() + 10 * 60 * 1000; saveState_(file, state); console.error(`Job ${state.jobId}: ${state.deliveryError}`); return 'WAIT'; }
+    const recipient = resolveJobRecipient_(state);
+    if (!recipient) { state.deliveryAttempts = Number(state.deliveryAttempts || 0) + 1; state.deliveryError = 'No reachable recipient address is available for this job.'; state.nextAttemptAt = Date.now() + 10 * 60 * 1000; saveState_(file, state); console.error(`Job ${state.jobId}: ${state.deliveryError}`); return 'WAIT'; }
     let htmlFile;
     try { htmlFile = DriveApp.getFileById(state.resultFileId); }
     catch (err) {
@@ -354,7 +381,7 @@ function handleModelFailure_(file, state, result, stageName) {
       saveState_(file, state); console.warn(`Job ${state.jobId}: incomplete output; retrying ${stageName}.`); return 'WAIT';
     }
   }
-  if (result && result.rateLimited && Number(state.retryCount || 0) < CONFIG.MAX_RETRIES) {
+  if (result && (result.rateLimited || result.transient) && Number(state.retryCount || 0) < CONFIG.MAX_RETRIES) {
     state.retryCount = Number(state.retryCount || 0) + 1;
     state.nextAttemptAt = Date.now() + CONFIG.GROQ_BACKOFF_MS;
     state.deliveryError = errorMessage;
@@ -377,7 +404,7 @@ function processFailurePending_(file, state) {
   const parts = state.processedParts || [];
   const options = parts.length ? { attachments: [Utilities.newBlob(parts.join('\n\n'), MimeType.HTML, 'partial_recovery.html')] } : {};
   try {
-    const recipient = resolveFailureRecipient_(state);
+    const recipient = resolveJobRecipient_(state);
     if (!recipient) {
       const attempts = Number(state.failureAttempts || 0) + 1;
       state.failureAttempts = attempts;
@@ -407,7 +434,16 @@ function collectSourceText_(msg) {
     const type = (att.getContentType() || '').toLowerCase();
     const textLike = type.indexOf('text/') === 0 || /\.(js|jsx|mjs|cjs|ts|tsx|html|htm|css|scss|json|md|txt|xml|svg|vue|svelte)$/i.test(name);
     if (!textLike) continue;
-    text += `\n\n/* --- Attached File: ${name} --- */\n${att.getDataAsString()}`;
+    let body;
+    try { body = att.getDataAsString(); }
+    catch (err) {
+      // An unreadable attachment must not abort job creation, or the unread
+      // thread would be re-polled forever and stall every thread behind it.
+      console.warn(`Attachment ${name} could not be read and was skipped:`, err);
+      text += `\n\n/* --- Attached File: ${name} (unreadable, skipped) --- */`;
+      continue;
+    }
+    text += `\n\n/* --- Attached File: ${name} --- */\n${body}`;
     if (text.length >= CONFIG.MAX_TOTAL_INPUT_CHARS) { text = text.substring(0, CONFIG.MAX_TOTAL_INPUT_CHARS) + '\n\n/* --- INPUT TRUNCATED: MAX_TOTAL_INPUT_CHARS reached --- */'; break; }
   }
   return text.trim();
@@ -455,24 +491,24 @@ function processChunk_({ instruction, fileSummary, chunk, chunkIndex, totalChunk
 
 function callGroq_(payload) {
   const apiKey = getGroqApiKey_();
-  if (!apiKey) return { ok: false, needsSplit: false, rateLimited: false, errorMessage: 'GROQ_API_KEY is missing.' };
+  if (!apiKey) return { ok: false, needsSplit: false, rateLimited: false, transient: false, errorMessage: 'GROQ_API_KEY is missing.' };
   const options = { method: 'post', contentType: 'application/json', muteHttpExceptions: true, headers: { Authorization: `Bearer ${apiKey}` }, payload: JSON.stringify(payload) };
   let response;
   try { response = UrlFetchApp.fetch(CONFIG.API_URL, options); }
-  catch (err) { return { ok: false, needsSplit: false, rateLimited: false, errorMessage: `Network call failed: ${err}` }; }
+  catch (err) { return { ok: false, needsSplit: false, rateLimited: false, transient: true, errorMessage: `Network call failed: ${err}` }; }
   const code = response.getResponseCode();
   let data;
   try { data = JSON.parse(response.getContentText()); }
-  catch (_) { return { ok: false, needsSplit: false, rateLimited: false, errorMessage: `Unparseable Groq response (HTTP ${code}).` }; }
+  catch (_) { return { ok: false, needsSplit: false, rateLimited: false, transient: true, errorMessage: `Unparseable Groq response (HTTP ${code}).` }; }
   const rawError = data && data.error && data.error.message ? String(data.error.message) : '';
   const errorMessage = rawError.toLowerCase();
-  if (code === 429) return { ok: false, needsSplit: false, rateLimited: true, errorMessage: rawError || 'Groq rate limit reached.' };
-  if ((code === 400 || code === 413) && /(large|limit|token|context|length)/i.test(errorMessage)) return { ok: false, needsSplit: true, rateLimited: false, errorMessage: rawError || `Groq rejected the request as too large (HTTP ${code}).` };
-  if (code >= 500 && code <= 599) return { ok: false, needsSplit: false, rateLimited: true, errorMessage: rawError || `Groq server error (HTTP ${code}).` };
-  if (data && data.error) return { ok: false, needsSplit: false, rateLimited: false, errorMessage: rawError || `Groq API error (HTTP ${code}).` };
-  if (code < 200 || code >= 300) return { ok: false, needsSplit: false, rateLimited: false, errorMessage: `Groq request failed with HTTP ${code}.` };
+  if (code === 429) return { ok: false, needsSplit: false, rateLimited: true, transient: true, errorMessage: rawError || 'Groq rate limit reached.' };
+  if ((code === 400 || code === 413) && /(large|limit|token|context|length)/i.test(errorMessage)) return { ok: false, needsSplit: true, rateLimited: false, transient: false, errorMessage: rawError || `Groq rejected the request as too large (HTTP ${code}).` };
+  if (code >= 500 && code <= 599) return { ok: false, needsSplit: false, rateLimited: true, transient: true, errorMessage: rawError || `Groq server error (HTTP ${code}).` };
+  if (data && data.error) return { ok: false, needsSplit: false, rateLimited: false, transient: false, errorMessage: rawError || `Groq API error (HTTP ${code}).` };
+  if (code < 200 || code >= 300) return { ok: false, needsSplit: false, rateLimited: false, transient: false, errorMessage: `Groq request failed with HTTP ${code}.` };
   const content = data && data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content;
-  if (typeof content !== 'string') return { ok: false, needsSplit: false, rateLimited: false, errorMessage: 'Groq returned no assistant content.' };
+  if (typeof content !== 'string') return { ok: false, needsSplit: false, rateLimited: false, transient: true, errorMessage: 'Groq returned no assistant content.' };
   return { ok: true, generatedText: content };
 }
 
@@ -490,7 +526,7 @@ function finalizeJob_(state) {
     const repairPrompt = `Repair this potentially truncated HTML document.\nPreserve its current design and behavior. Do not invent personal information.\nReturn ONLY the complete standalone HTML document inside one HTML code block.\nThe final output MUST contain </body> and </html>.\n\nCURRENT OUTPUT:\n${html}`;
     const repair = callGroq_({ model: CONFIG.GROQ_MODEL, max_completion_tokens: getSafeCompletionBudget_(repairPrompt), messages: [{ role: 'system', content: 'Repair incomplete HTML. Return only a complete runnable document. Do not invent personal facts or contact details.' }, { role: 'user', content: repairPrompt }] });
     if (repair.ok) { const repaired = extractHtml_(repair.generatedText || '').trim(); if (isCompleteHtml_(repaired)) return { ok: true, html: repaired }; }
-    if (repair.rateLimited) return repair;
+    if (repair.rateLimited || repair.transient) return repair;
     return { ok: false, incomplete: true, rateLimited: false, errorMessage: 'Generated HTML was incomplete and the repair pass did not finish it.' };
   }
   const mergePrompt = `Original task: ${state.instruction}\nGlobal context: ${state.fileSummary}\nNever invent personal facts or contact information.\n\nMerge the fragments into one cohesive runnable HTML document. Preserve functionality, remove duplicate wrappers, repair obvious seams, and return a complete document ending with </html>.\n\nFRAGMENTS:\n${combined}`;
@@ -499,7 +535,7 @@ function finalizeJob_(state) {
   if (canMerge) {
     const result = callGroq_({ model: CONFIG.GROQ_MODEL, max_completion_tokens: getSafeCompletionBudget_(mergePrompt), messages: [{ role: 'system', content: 'Merge transformed fragments into one complete runnable HTML document. Preserve functionality and do not invent personal information.' }, { role: 'user', content: mergePrompt }] });
     if (result.ok) { const html = extractHtml_(result.generatedText || '').trim(); if (isCompleteHtml_(html)) return { ok: true, html }; }
-    if (result.rateLimited) return result;
+    if (result.rateLimited || result.transient) return result;
   }
   const fallback = /<html[\s>]/i.test(combined) ? combined : '<!DOCTYPE html>\n<html>\n<head>\n<meta charset="UTF-8">\n<meta name="viewport" content="width=device-width, initial-scale=1">\n</head>\n<body>\n' + combined + '\n</body>\n</html>';
   if (!isCompleteHtml_(fallback)) return { ok: false, incomplete: true, rateLimited: false, errorMessage: 'Chunked output could not be assembled into a complete HTML document.' };
@@ -534,19 +570,20 @@ function escapeHtml_(value) {
 function resolveSenderEmail_(message) {
   let from = '';
   try { from = message.getFrom(); } catch (err) { console.warn('Could not read message sender:', err); }
-  return extractEmailAddress_(from) || getOwnerEmail_();
+  const candidate = extractEmailAddress_(from);
+  return isEmailLike_(candidate) ? candidate : getOwnerEmail_();
 }
 
-function resolveFailureRecipient_(state) {
+function resolveJobRecipient_(state) {
   const stored = String(state.recipientEmail || '').trim();
-  if (stored) return stored;
+  if (isEmailLike_(stored)) return stored;
   const thread = state.messageId ? getThreadSafely_(state.threadId) : null;
   if (thread) {
     try {
       const original = thread.getMessages().find(message => message.getId() === state.messageId);
       if (original) {
         const from = extractEmailAddress_(original.getFrom());
-        if (from) return from;
+        if (isEmailLike_(from)) return from;
       }
     } catch (err) {
       if (isGmailQuotaError_(err)) pauseGmailAfterQuotaError_(err); else console.error(`Job ${state.jobId}: Gmail message lookup failed:`, err);
@@ -564,6 +601,12 @@ function extractEmailAddress_(fromField) {
   const text = String(fromField || '').trim();
   const angle = text.match(/<([^>]+)>/);
   return (angle ? angle[1] : text).trim();
+}
+
+// Gmail addresses are not always well formed (display names, forwarded headers),
+// and sendEmail() would throw on every attempt for a job holding a bad address.
+function isEmailLike_(value) {
+  return /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(String(value || '').trim());
 }
 
 function getThreadSafely_(threadId) {
@@ -713,6 +756,7 @@ function inspectQueuedJobs() {
         currentIndex: Number(state.currentIndex || 0),
         totalChunks: Array.isArray(state.chunks) ? state.chunks.length : 0,
         finalizeRetryCount: Number(state.finalizeRetryCount || 0), deliveryAttempts: Number(state.deliveryAttempts || 0),
+        failureAttempts: Number(state.failureAttempts || 0),
         resultLookupFailures: Number(state.resultLookupFailures || 0), resultFileId: state.resultFileId || null,
         createdAt: state.createdAt || null,
         recipientEmail: state.recipientEmail || null, deliveryError: state.deliveryError || null, failureReason: state.failureReason || null

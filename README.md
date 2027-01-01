@@ -4,7 +4,7 @@ A serverless AI coding assistant that lives directly inside your Gmail inbox.
 
 CodeAgent turns an email into a persistent coding job: it reads your instructions and attached source files, sends the work to the Groq API, processes the job through a durable state machine, generates a finished HTML artifact, and emails the result back with a live Web App preview.
 
-> **Current release: v9** — durability hardening: failure notices always reach a real inbox, orphaned results recover, and delivered messages can never be queued twice.
+> **Current release: v10** — intake and privacy hardening: the preview endpoint only serves CodeAgent artifacts, transient model failures are retried instead of failing a job, and a single unreadable attachment can no longer stall the queue.
 
 ## ✨ Features
 
@@ -18,11 +18,16 @@ CodeAgent turns an email into a persistent coding job: it reads your instruction
 - **🧯 Safe recovery tools** — Existing jobs can be recovered without deleting their generated artifacts.
 - **✅ Output validation** — CodeAgent checks generated standalone HTML for required document structure and attempts a repair pass when the model truncates its output.
 - **🧠 Safer prompting** — CodeAgent explicitly tells the model not to invent personal contact details, credentials, employers, hobbies, or other personal facts.
-- **🔎 Queue diagnostics** — `inspectQueuedJobs()` exposes job state, retry timestamps, delivery attempts, result-lookup failures, and recorded errors.
+- **🔎 Queue diagnostics** — `inspectQueuedJobs()` exposes job state, retry timestamps, delivery and failure-notice attempts, result-lookup failures, and recorded errors.
 - **📬 Reliable failure notices** — failures are emailed to the persisted recipient, then the sender of the original message, then the script owner, so a job never dies silently and never reaches an unrelated thread participant.
 - **♻️ Orphan recovery** — a result file that cannot be read is retried, then reported instead of waiting forever; `recoverStuckJobs()` requeues it for another attempt.
 - **🚫 No duplicate jobs** — delivered message IDs are remembered, so a failed `markRead()` cannot make the same email run twice.
 - **⏳ Bounded queue lifetime** — jobs that stay unfinished for seven days are failed with a notice instead of occupying the queue.
+- **🔒 Preview-scoped Web App** — the preview endpoint only serves CodeAgent artifacts, so a file ID from elsewhere in Drive cannot be read through it.
+- **🌐 Retried model transport errors** — network failures and unreadable Groq responses back off and retry instead of failing the job.
+- **📎 Tolerant attachment intake** — an attachment that cannot be read is skipped and named in the prompt, instead of blocking the message.
+- **✉️ Validated recipients** — a sender that is not a real address is replaced before delivery, so no job retries a malformed address forever.
+- **⚡ Batched intake** — one poll handles up to five unread requests instead of one, within the execution budget.
 
 ## 🧠 How It Works
 
@@ -67,6 +72,8 @@ The Gmail poller and worker are intentionally separated. The poller only finds a
 4. Deploy it and copy the resulting Web App URL.
 
 The Web App URL is used when CodeAgent creates the live preview link for completed HTML files.
+
+The endpoint only serves files that CodeAgent created: a request for any other Drive file ID returns a generic "Preview expired or not found" page. That matters because a Web App deployed to run as the script owner can otherwise act as a read window into your whole Drive.
 
 ### 3. Add Script Properties
 
@@ -168,7 +175,7 @@ Reports the enabled state, integration configuration, Gmail pause state, queue s
 inspectQueuedJobs();
 ```
 
-Prints the current queue state, including job stage, retry time, chunk progress, recipient, delivery attempts, result-lookup failures, and recorded errors.
+Prints the current queue state, including job stage, retry time, chunk progress, recipient, delivery attempts, failure-notice attempts, result-lookup failures, and recorded errors.
 
 ### Run one worker pass manually
 
@@ -202,9 +209,20 @@ emergencyStop();
 
 Disables CodeAgent and removes the managed triggers while preserving existing Drive jobs.
 
-## 🧪 v9 Reliability Changes
+## 🧪 v10 Reliability & Security Changes
 
-v9 keeps the v8 architecture and closes the durability gaps that v8 could still hit. The most important changes are:
+v10 keeps the v9 architecture and closes the intake, transport, and privacy gaps that v9 could still hit. The most important changes are:
+
+- The Web App preview endpoint only serves files that CodeAgent itself created (`CodePreview_*.html` with an HTML content type). Previously any Drive file ID could be rendered through the endpoint, which runs as the script owner, so a leaked ID exposed job state or unrelated documents.
+- Transient model failures are retried. Network errors, unparseable Groq responses, and empty completions now back off and retry within the normal retry budget instead of failing the job on the first blip.
+- An attachment that cannot be read is skipped and marked in the prompt, so job creation still succeeds. Before, the exception aborted job creation while the thread stayed unread, which re-polled the same message every five minutes and starved every thread behind it.
+- Recipients are validated before delivery. A `From` header without a real address, or a persisted recipient from an older job, falls back to the original thread sender and then the script owner instead of retrying a malformed address forever.
+- One Gmail poll now creates up to five jobs instead of one, within the same execution and lock budget. Throughput is no longer capped at one request per five-minute cycle.
+- `inspectQueuedJobs()` reports failure-notice attempts alongside delivery attempts, so a stuck notice is visible.
+- `initializeCodeAgent()` now always leaves CodeAgent disabled. It previously wrote the flag only when it was unset, so running it on an enabled agent deleted the triggers while leaving the flag on — an agent that reported itself enabled and could never run again.
+- Unused `GITHUB_*` and `SLACK_*` script property names were removed from `CONFIG`. Those integrations remain roadmap items and never read a property.
+
+### v9 changes carried forward
 
 - Failure notices resolve a recipient from the persisted job state, then the sender of the original message, then the script owner. The previous release could call an undefined helper and retry the notice forever; the thread's latest participant is never used, so a forwarded thread cannot leak a partial result.
 - A missing result file is retried up to three times before a job is marked orphaned, and an orphaned job now notifies the user instead of waiting silently.
@@ -234,7 +252,7 @@ npm test
 
 `tests/gas-shim.js` loads `code.gs` into a `vm` context with in-memory implementations of the Apps Script services CodeAgent uses (`PropertiesService`, `DriveApp`, `GmailApp`, `UrlFetchApp`, `ScriptApp`, `LockService`, `Session`). The tests then drive real CodeAgent functions; nothing in `code.gs` is mocked or stubbed.
 
-The suite covers chunk splitting, HTML extraction and validation, job creation and dedupe, the full `PROCESS → FINALIZE → SEND_RESULT` pipeline, failure-notice routing, Gmail quota pauses, orphaned-result recovery, job expiry, and queue diagnostics.
+The suite covers chunk splitting, HTML extraction and validation, job creation and dedupe, the full Gmail intake → `SUMMARY → PROCESS → FINALIZE → SEND_RESULT` → delivered preview pipeline, failure-notice routing, Gmail quota pauses, orphaned-result recovery, job expiry, queue diagnostics, preview-endpoint scoping, transient-error retries, unreadable attachments, recipient validation, batched intake, jobs persisted by an older release, and the enable/disable lifecycle.
 
 ## ⚠️ Quotas & Limitations
 
@@ -243,7 +261,9 @@ CodeAgent is designed around persistence rather than trying to eliminate platfor
 - Google Apps Script execution, Gmail, Drive, and trigger quotas still apply.
 - Groq rate limits can delay processing; the worker uses persisted retry timestamps instead of sleeping inside an execution.
 - Gmail quota errors can temporarily pause email operations while Drive/Groq work remains independent.
-- Live previews depend on the Apps Script Web App deployment and its access configuration.
+- Live previews depend on the Apps Script Web App deployment and its access configuration. Preview artifacts are shared as anyone-with-link so the URL works for the recipient.
+- The worker processes one job step per execution on purpose. Each model call is large, and the persisted `nextAttemptAt` backoff is what keeps the account under the Groq tokens-per-minute limit. More steps per run would trade that safety for latency.
+- Result delivery and failure notices retry with a growing backoff and no attempt cap, because dropping the artifact is worse than a slow delivery. `inspectQueuedJobs()` shows the counters when you want to intervene.
 - The project is not a production-grade multi-user SaaS system; it is a lightweight serverless coding assistant built around a personal Gmail workflow.
 
 ## 📁 Repository
@@ -251,7 +271,10 @@ CodeAgent is designed around persistence rather than trying to eliminate platfor
 The main Apps Script implementation is:
 
 ```text
-code.gs
+code.gs               # the entire agent: intake, queue, worker, delivery
+tests/codeagent.test.js
+tests/gas-shim.js     # in-memory Apps Script services for the tests
+package.json          # npm test
 ```
 
 The GitHub repository is:

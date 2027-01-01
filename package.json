@@ -1,6 +1,6 @@
 {
   "name": "codeagent",
-  "version": "9.0.0",
+  "version": "10.0.0",
   "private": true,
   "description": "Serverless Gmail coding agent built on Google Apps Script.",
   "scripts": {
